@@ -707,7 +707,7 @@
   const equalizerState = () => (window.__demoOs || 'windows') === 'linux'
     ? { available: true, enabled: eq.enabled, error: null, freqs: eq.freqs, gains: eq.gains, limit: 12 }
     : { available: false, enabled: false, error: 'The equalizer is available on Linux only', freqs: eq.freqs, gains: eq.gains, limit: 12 };
-  async function deckState(unfiltered = false) {
+  async function deckState() {
     const c = await config(), controls = c.controls || {};
     // the output device follows the computer's volume, and the first player is the one in /api/state
     Object.assign(deck.audio.devices[0], { volume: audio.volume, muted: audio.muted });
@@ -723,8 +723,9 @@
       : deck.audio;
     const platform = window.__demoOs || deck.platform;
     const canRouteApplications = platform === 'windows' || (platform === 'linux' && !!window.__demoPulse && deckAudio.available);
+    // ControlDeck.MarkHidden
     const hidden = Array.isArray(controls.hiddenOutputs) ? controls.hiddenOutputs : [];
-    const shownAudio = unfiltered ? deckAudio : { ...deckAudio, devices: deckAudio.devices.filter(d => d.direction !== 'output' || !hidden.includes(d.id)) };
+    const shownAudio = { ...deckAudio, devices: deckAudio.devices.map(d => (d.direction === 'output' && hidden.includes(d.id) ? { ...d, hidden: true } : d)) };
     return { ...deck, platform, audio: shownAudio, canRouteApplications, allowListening: !!controls.allowListening, allowPower: !!controls.allowPower,
       // ControlDeck.Describe / DescribeShortcut: ids, labels and kinds only
       actions: (controls.actions || []).filter((a) => a.enabled !== false).map((a) => ({ id: a.id, name: a.label, kind: a.kind, state: actionState[a.id] ?? (/^(app|project|shortcut|focus)$/.test(a.kind) ? (c.shortcuts.some((x) => x.id === a.target) ? 'Ready' : 'Shortcut is missing') : null),
@@ -1000,7 +1001,6 @@
       actions: [], output: null, input: null, defaults: { ...deck.audio.defaults } });
     if (path.startsWith('/api/controls/task-output/')) return new Response(actionState[decodeURIComponent(path.split('/').pop())] ? '> made-up output: the demo runs no commands\n' : '', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     if (path === '/api/controls/state') return json(await deckState());
-    if (path === '/api/controls/output-devices') return json((await deckState(true)).audio.devices.filter(d => d.direction === 'output'));
     // only ids and peaks, as the agent's /api/controls/levels (#793): the meters move between state requests
     if (path === '/api/controls/levels') {
       const audio = (await deckState()).audio || {};

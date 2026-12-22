@@ -47,6 +47,7 @@ public sealed class ControlDeckCommandTests
     }
     private sealed class Fixture : IDisposable
     {
+        public ConfigStore Config { get; }
         private readonly string _directory=Path.Combine(Path.GetTempPath(),"phonebox-controls-"+Guid.NewGuid().ToString("N"));
         public readonly Native Native=new();
         public readonly ControlDeck Deck;
@@ -55,21 +56,22 @@ public sealed class ControlDeckCommandTests
         {
             Directory.CreateDirectory(_directory);var path=Path.Combine(_directory,"config.json");
             File.WriteAllText(path,"{\"controls\":"+controls+configFields+"}");
-            Deck=new(new ConfigStore(path),Native,NullLogger<ControlDeck>.Instance,()=>Now);
+            Config=new ConfigStore(path);
+            Deck=new(Config,Native,NullLogger<ControlDeck>.Instance,()=>Now);
         }
         public Task<DeckResult> Act(string kind,string id,int? value=null,string? op=null)=>Deck.Act(kind,id,op,value,null,null,default);
         public void Dispose(){Deck.Dispose();Directory.Delete(_directory,true);}
     }
 
     [Fact]
-    public async Task HiddenOutputsAreOmittedFromSharedWidgetStateButInputsRemain()
+    public async Task HiddenOutputsAreMarkedAndStaySentForTheDefaultAndTheRoutes()
     {
-        using var f = new Fixture("""{"hiddenOutputs":["headset","disconnected"]}""");
+        using var f = new Fixture("""{"hiddenOutputs":["speaker","mic","disconnected"]}""");
         var json = System.Text.Json.JsonSerializer.SerializeToElement(await f.Deck.Snapshot(default));
-        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray()
-            .Select(x => x.GetProperty("Id").GetString()!).ToArray();
-        Assert.Equal(["speaker", "mic"], devices);
-        Assert.Equal(3, f.Native.Audio().Devices.Count); // the system and the settings picker retain the full list
+        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray().ToArray();
+        Assert.Equal(3, devices.Length); // a volume widget on the default output still finds it when it is hidden
+        // an input with a listed id is not hidden, and only a hidden output carries the mark
+        Assert.Equal(["speaker"], devices.Where(x => x.TryGetProperty("Hidden", out var h) && h.GetBoolean()).Select(x => x.GetProperty("Id").GetString()!));
     }
 
     [Fact]
@@ -77,17 +79,18 @@ public sealed class ControlDeckCommandTests
     {
         using var f = new Fixture();
         var json = System.Text.Json.JsonSerializer.SerializeToElement(await f.Deck.Snapshot(default));
-        Assert.Equal(3, json.GetProperty("audio").GetProperty("Devices").GetArrayLength());
+        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray().ToArray();
+        Assert.Equal(3, devices.Length);
+        Assert.DoesNotContain(devices, x => x.TryGetProperty("Hidden", out _));
     }
 
     [Fact]
-    public async Task HidingAllOutputsDoesNotHideTheMicrophone()
+    public void HiddenOutputsAreKeptOnceAndABadListReadsAsNone()
     {
-        using var f = new Fixture("""{"hiddenOutputs":["speaker","headset"]}""");
-        var json = System.Text.Json.JsonSerializer.SerializeToElement(await f.Deck.Snapshot(default));
-        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray().ToArray();
-        Assert.Equal("mic", Assert.Single(devices).GetProperty("Id").GetString());
-        Assert.False(Lan.AllowedOverLan("/api/controls/output-devices"));
+        using var f = new Fixture("""{"hiddenOutputs":["speaker",null," ","speaker","headset"]}""");
+        Assert.Equal(["speaker", "headset"], f.Config.Get().Controls.HiddenOutputs);
+        using var none = new Fixture("""{"hiddenOutputs":null}""");
+        Assert.Empty(none.Config.Get().Controls.HiddenOutputs);
     }
 
     [Fact]
