@@ -11,12 +11,15 @@ using System.Text.Json;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// What a TrueNAS widget gets for one server: its name, the connection's state (and only the kind of an error), and what
-/// the server last said. Never the address, the user name, the key or the system serial.
+/// What a NAS widget gets for one server: its name and type (which picks the drawing), the connection's state (and only
+/// the kind of an error), and what the server last said. Never the address, the user name, the key or the system serial.
 /// </summary>
-public sealed record TrueNasServerStatus(string Name, string State, string? ErrorKind, long? Updated,
+public sealed record TrueNasServerStatus(string Name, string Type, string State, string? ErrorKind, long? Updated,
     TrueNasInfo? Info, IReadOnlyList<TrueNasPool>? Pools, TrueNasPool? Boot, TrueNasLive? Live,
-    IReadOnlyList<TrueNasAlert>? Alerts = null, IReadOnlyList<TrueNasDisk>? Disks = null);
+    IReadOnlyList<TrueNasAlert>? Alerts = null, IReadOnlyList<TrueNasDisk>? Disks = null, TrueNasAlertCount? AlertCount = null);
+
+/// <summary>How many alerts need a look (WARNING and worse) and how many only inform: all of them, not just the ones listed.</summary>
+public sealed record TrueNasAlertCount(int Look, int Notices);
 
 /// <summary>
 /// One alert from <c>alert.list</c> that is not dismissed: its level (INFO to EMERGENCY), its class, the text TrueNAS
@@ -175,7 +178,18 @@ internal static class TrueNasReport
     private static readonly string[] Levels = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO"];
 
     /// <summary>The alerts from <c>alert.list</c> that are not dismissed, the most severe first, then the newest; at most 20.</summary>
-    internal static List<TrueNasAlert> Alerts(JsonElement list)
+    internal static List<TrueNasAlert> Alerts(JsonElement list) =>
+        AllAlerts(list).OrderBy(a => Array.IndexOf(Levels, a.Level)).ThenByDescending(a => a.At ?? 0).Take(20).ToList();
+
+    /// <summary>The counts for the overview, over every alert that is not dismissed: the list stops at 20.</summary>
+    internal static TrueNasAlertCount AlertCount(JsonElement list)
+    {
+        var all = AllAlerts(list);
+        var notices = all.Count(a => a.Level is "NOTICE" or "INFO");
+        return new TrueNasAlertCount(all.Count - notices, notices);
+    }
+
+    private static List<TrueNasAlert> AllAlerts(JsonElement list)
     {
         var alerts = new List<TrueNasAlert>();
         if (list.ValueKind != JsonValueKind.Array) return alerts;
@@ -186,7 +200,7 @@ internal static class TrueNasReport
             alerts.Add(new TrueNasAlert(level, Text(a, "klass", 64), Text(a, "formatted", 400) ?? Text(a, "text", 400),
                 Date(a, "last_occurrence") ?? Date(a, "datetime")));
         }
-        return alerts.OrderBy(a => Array.IndexOf(Levels, a.Level)).ThenByDescending(a => a.At ?? 0).Take(20).ToList();
+        return alerts;
     }
 
     /// <summary>
@@ -293,43 +307,7 @@ internal sealed class TrueNasRpc : IAsyncDisposable
     internal static async Task<TrueNasRpc> ConnectAsync(TrueNasServer s, Func<string, CancellationToken, Task<IPAddress[]>> resolve, Trust trust, CancellationToken ct)
     {
         if (s.Fingerprint is not { } pin) throw new TrueNasFailure("config");
-        var handler = new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(6),
-            ConnectCallback = async (ctx, token) =>
-            {
-                // a name that resolves to no local address is refused before anything is sent
-                var local = await KlipperMonitor.LocalAddressesAsync(ctx.DnsEndPoint.Host, resolve, token);
-                for (var i = 0; ; i++)
-                {
-                    var socket = new Socket(local[i].AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-                    try
-                    {
-                        await socket.ConnectAsync(new IPEndPoint(local[i], ctx.DnsEndPoint.Port), token);
-                        return new NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch (SocketException) when (i < local.Count - 1) { socket.Dispose(); }
-                    catch { socket.Dispose(); throw; }
-                }
-            },
-            SslOptions = new SslClientAuthenticationOptions
-            {
-                // the pin is the only check: a NAS's own certificate names neither its address nor a known authority
-                RemoteCertificateValidationCallback = (_, certificate, _, _) =>
-                {
-                    if (certificate is null) return false;
-                    var seen = Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
-                    trust.Seen = seen;
-                    var ok = CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(seen), Encoding.ASCII.GetBytes(pin));
-                    if (!ok) trust.Rejected = true;
-                    return ok;
-                },
-            },
-        };
-        var invoker = new HttpMessageInvoker(handler);
+        var invoker = new HttpMessageInvoker(PinnedHandler(pin, resolve, trust));
         var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
         ws.Options.SetRequestHeader("User-Agent", "PhoneBox/" + AppPaths.Version);
@@ -349,6 +327,48 @@ internal sealed class TrueNasRpc : IAsyncDisposable
         }
         return new TrueNasRpc(ws, invoker);
     }
+
+    /// <summary>
+    /// The connection to a NAS: only to a local address (a name that resolves to none is refused before anything is sent),
+    /// and only to the pinned certificate, which the TLS handshake checks before any request goes out. Shared by the
+    /// TrueNAS WebSocket and the Unraid GraphQL reader.
+    /// </summary>
+    internal static SocketsHttpHandler PinnedHandler(string pin, Func<string, CancellationToken, Task<IPAddress[]>> resolve, Trust trust) => new()
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(6),
+        ConnectCallback = async (ctx, token) =>
+        {
+            // a name that resolves to no local address is refused before anything is sent
+            var local = await KlipperMonitor.LocalAddressesAsync(ctx.DnsEndPoint.Host, resolve, token);
+            for (var i = 0; ; i++)
+            {
+                var socket = new Socket(local[i].AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(local[i], ctx.DnsEndPoint.Port), token);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch (SocketException) when (i < local.Count - 1) { socket.Dispose(); }
+                catch { socket.Dispose(); throw; }
+            }
+        },
+        SslOptions = new SslClientAuthenticationOptions
+        {
+            // the pin is the only check: a NAS's own certificate names neither its address nor a known authority
+            RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+            {
+                if (certificate is null) return false;
+                var seen = Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
+                trust.Seen = seen;
+                var ok = CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(seen), Encoding.ASCII.GetBytes(pin));
+                if (!ok) trust.Rejected = true;
+                return ok;
+            },
+        },
+    };
 
     /// <summary>The kind of a failed connection; never its text, which names the address.</summary>
     internal static string KindOf(Exception e, Trust trust, string? pin)
@@ -500,7 +520,8 @@ internal sealed class TrueNasRpc : IAsyncDisposable
 /// <summary>
 /// The connections to the TrueNAS servers in the settings, each one only while a TrueNAS widget on an enabled page shows
 /// it. Each logs in with the server's read-only key, reads <c>system.info</c>, the pools (with their root datasets' space)
-/// and the boot pool every minute, and subscribes to <c>reporting.realtime</c> only while an overview shows the server. It
+/// and the boot pool every minute, and subscribes to <c>reporting.realtime</c> only while an overview shows the server; the
+/// alerts and the disks while their views or an overview (which counts them) show it. It
 /// calls nothing that changes the server, and never a method that reads a disk (<c>disk.temperatures</c> would wake a
 /// sleeping drive). A failure is retried with a longer wait each time, and only the kind of an error is kept.
 /// </summary>
@@ -508,11 +529,18 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
 {
     public const string WidgetType = "truenas";
     internal const string Off = "off", Connecting = "connecting", Connected = "connected", Error = "error";
-    private static readonly SemaphoreSlim TestGate = new(1, 1);
+    /// <summary>One Settings › Test at a time, for both server types.</summary>
+    internal static readonly SemaphoreSlim TestGate = new(1, 1);
 
-    /// <summary>The views a server's widgets show: each one adds its own reads.</summary>
+    /// <summary>The views a server's widgets show: each one adds its own reads. Docker is offered for Unraid servers only.</summary>
     [Flags]
-    internal enum Views { None = 0, Overview = 1, Pools = 2, Alerts = 4, Disks = 8 }
+    internal enum Views { None = 0, Overview = 1, Pools = 2, Alerts = 4, Disks = 8, Docker = 16 }
+
+    /// <summary>The alerts are read for their view, and for the overview, which counts them.</summary>
+    internal static bool ReadsAlerts(Views views) => (views & (Views.Alerts | Views.Overview)) != 0;
+
+    /// <summary>The disks are read for their view, and for the overview and the pools, which show the hottest.</summary>
+    internal static bool ReadsDisks(Views views) => (views & (Views.Disks | Views.Overview | Views.Pools)) != 0;
 
     /// <summary>How often the disks' temperatures are read: the graph gets a reading a minute, a disk warms slowly.</summary>
     internal TimeSpan DisksEvery { get; init; } = TimeSpan.FromMinutes(5);
@@ -536,6 +564,7 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
         public volatile TrueNasPool? Boot;
         public volatile TrueNasLive? Live;
         public volatile IReadOnlyList<TrueNasAlert>? Alerts;
+        public volatile TrueNasAlertCount? AlertCount;
         public volatile IReadOnlyList<TrueNasDisk>? Disks;
     }
 
@@ -554,28 +583,37 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
     public IReadOnlyList<TrueNasServerStatus> Snapshot() => Snapshot(config.Get().TrueNas);
 
     /// <summary>The widget's answer for <paramref name="cfg"/>, the configuration the caller also reads its switch from.</summary>
-    public IReadOnlyList<TrueNasServerStatus> Snapshot(TrueNasConfig cfg)
+    public IReadOnlyList<TrueNasServerStatus> Snapshot(TrueNasConfig cfg) => cfg.Servers.Select(s => Status(cfg, s)).ToList();
+
+    /// <summary>
+    /// The answer of <c>/api/truenas</c>: every server in the settings, in their order, each from its type's reader. Each
+    /// status carries its type, which picks the phone's drawing.
+    /// </summary>
+    public static IReadOnlyList<object> Snapshot(TrueNasConfig cfg, TrueNasMonitor truenas, UnraidMonitor unraid) =>
+        cfg.Servers.Select(s => TrueNasConfig.CleanType(s.Type) == TrueNasConfig.UnraidType ? (object)unraid.Status(cfg, s) : truenas.Status(cfg, s)).ToList();
+
+    /// <summary>One server's status, as this reader knows it.</summary>
+    internal TrueNasServerStatus Status(TrueNasConfig cfg, TrueNasServer s)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return cfg.Servers.Select(s =>
-        {
-            var link = cfg.Enabled ? _links.GetValueOrDefault(s.Name!) : null;
-            if (link is null) return new TrueNasServerStatus(s.Name!, Off, null, null, null, null, null, null);
-            // the server's address or key changed and the old link isn't replaced yet: what it read is another server's
-            if (link.Signature != Signature(s)) return new TrueNasServerStatus(s.Name!, Connecting, null, null, null, null, null, null);
-            var at = Interlocked.Read(ref link.Updated);
-            var live = link.Live is { } l && now - l.At <= LiveStale.TotalMilliseconds ? l : null;
-            return new TrueNasServerStatus(s.Name!, link.State, link.ErrorKind, at > 0 ? at : null, link.Info, link.Pools, link.Boot, live,
-                link.Alerts, link.Disks);
-        }).ToList();
+        var type = TrueNasConfig.CleanType(s.Type);
+        var link = cfg.Enabled ? _links.GetValueOrDefault(s.Name!) : null;
+        if (link is null) return new TrueNasServerStatus(s.Name!, type, Off, null, null, null, null, null, null);
+        // the server's address or key changed and the old link isn't replaced yet: what it read is another server's
+        if (link.Signature != Signature(s)) return new TrueNasServerStatus(s.Name!, type, Connecting, null, null, null, null, null, null);
+        var at = Interlocked.Read(ref link.Updated);
+        var live = link.Live is { } l && now - l.At <= LiveStale.TotalMilliseconds ? l : null;
+        return new TrueNasServerStatus(s.Name!, type, link.State, link.ErrorKind, at > 0 ? at : null, link.Info, link.Pools, link.Boot, live,
+            link.Alerts, link.Disks, link.AlertCount);
     }
 
     /// <summary>
-    /// The servers a TrueNAS widget on an enabled page (or in an enabled Smart Stack) shows, and the views that show each
-    /// (the live feed only for an overview, the alerts and the disks only for their views). A widget with no server name
-    /// shows the first server. With no such widget, no server is connected.
+    /// The servers of <paramref name="type"/> a NAS widget on an enabled page (or in an enabled Smart Stack) shows, and the
+    /// views that show each (the live feed only for an overview, the alerts for their view and the overview, the disks for theirs, the overview and the pools, Docker only
+    /// for an Unraid server). A widget with no server name shows the first server. With no such widget, no server is
+    /// connected.
     /// </summary>
-    internal static Dictionary<string, (TrueNasServer Server, Views Views)> Shown(AgentConfig c)
+    internal static Dictionary<string, (TrueNasServer Server, Views Views)> Shown(AgentConfig c, string type = TrueNasConfig.TrueNasType)
     {
         var shown = new Dictionary<string, (TrueNasServer, Views)>(StringComparer.OrdinalIgnoreCase);
         var servers = c.TrueNas.Servers;
@@ -584,15 +622,21 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
         {
             var want = (w.Str("server") ?? "").Trim();
             var s = want.Length == 0 ? servers[0] : servers.FirstOrDefault(x => string.Equals(x.Name, want, StringComparison.OrdinalIgnoreCase));
-            if (s is null) continue;
-            // as the phone draws it: anything it does not know is the overview
-            var view = w.Str("show") switch { "pools" => Views.Pools, "alerts" => Views.Alerts, "disks" => Views.Disks, _ => Views.Overview };
+            // each reader speaks to the servers of its own type
+            if (s is null || TrueNasConfig.CleanType(s.Type) != type) continue;
+            // as the phone draws it: anything it does not know (Docker on a TrueNAS server) is the overview
+            var view = w.Str("show") switch
+            {
+                "pools" => Views.Pools, "alerts" => Views.Alerts, "disks" => Views.Disks,
+                "docker" when type == TrueNasConfig.UnraidType => Views.Docker,
+                _ => Views.Overview,
+            };
             shown[s.Name!] = (s, view | (shown.TryGetValue(s.Name!, out var before) ? before.Item2 : Views.None));
         }
         return shown;
     }
 
-    private static string Signature(TrueNasServer s) => $"{s.Host}|{s.Port}|{s.Username}|{s.ApiKey}|{s.Fingerprint}";
+    internal static string Signature(TrueNasServer s) => $"{TrueNasConfig.CleanType(s.Type)}|{s.Host}|{s.Port}|{s.Username}|{s.ApiKey}|{s.Fingerprint}";
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -601,7 +645,7 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
             while (!ct.IsCancellationRequested)
             {
                 var all = config.Get();
-                var wanted = all.TrueNas.Enabled ? Shown(all) : [];
+                var wanted = all.TrueNas.Enabled ? Shown(all, TrueNasConfig.TrueNasType) : [];
                 foreach (var (key, link) in _links)
                     // a changed server, or a view added or taken away (the live feed is asked for when connecting)
                     if (!wanted.TryGetValue(key, out var w) || Signature(w.Server) != link.Signature || w.Views != link.Shows)
@@ -756,12 +800,17 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
         TrueNasPool? boot = null;
         try { boot = TrueNasReport.Pool(await rpc.CallAsync("boot.get_state", [], ct)); }
         catch (TrueNasFailure f) when (Optional(f)) { /* a key whose role may not read it sees no boot pool; the rest still shows */ }
-        if (link.Shows.HasFlag(Views.Alerts))
+        if (ReadsAlerts(link.Shows))
         {
-            try { link.Alerts = TrueNasReport.Alerts(await rpc.CallAsync("alert.list", [], ct)); }
-            catch (TrueNasFailure f) when (Optional(f)) { link.Alerts = null; }
+            try
+            {
+                var alerts = await rpc.CallAsync("alert.list", [], ct);
+                link.Alerts = TrueNasReport.Alerts(alerts);
+                link.AlertCount = TrueNasReport.AlertCount(alerts);
+            }
+            catch (TrueNasFailure f) when (Optional(f)) { link.Alerts = null; link.AlertCount = null; }
         }
-        if (link.Shows.HasFlag(Views.Disks) && now - Interlocked.Read(ref link.DisksRead) >= disksEvery.TotalMilliseconds)
+        if (ReadsDisks(link.Shows) && now - Interlocked.Read(ref link.DisksRead) >= disksEvery.TotalMilliseconds)
         {
             try { link.Disks = await ReadDisksAsync(rpc, ct); }
             catch (TrueNasFailure f) when (Optional(f)) { link.Disks = null; }
@@ -781,7 +830,7 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
     internal static Task<TrueNasTestResult> TestTypedAsync(TrueNasServer sent, TrueNasConfig stored, CancellationToken ct,
         Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null) =>
         TrueNasConfig.ForTest(sent, stored) is { } s
-            ? TestAsync(s, ct, resolve)
+            ? TrueNasConfig.CleanType(s.Type) == TrueNasConfig.UnraidType ? UnraidMonitor.TestAsync(s, ct, resolve) : TestAsync(s, ct, resolve)
             : Task.FromResult(new TrueNasTestResult(false, TrueNasConfig.IsPublicLiteral(sent.Host) ? "notLocal" : "config", null, null, null));
 
     /// <summary>
@@ -797,22 +846,7 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
         await TestGate.WaitAsync(ct);
         try
         {
-            if (s.Fingerprint is null)
-            {
-                try
-                {
-                    // each local address in turn, as the pinned connection does; the handshake only, nothing is sent
-                    var local = await KlipperMonitor.LocalAddressesAsync(s.Host!, resolve, ct);
-                    for (var i = 0; ; i++)
-                    {
-                        try { return new(false, "unpinned", await BambuMonitor.ReadCertificateAsync(local[i].ToString(), s.Port, ct), null, null); }
-                        catch (MqttFailure) when (i < local.Count - 1) { }
-                    }
-                }
-                catch (KlipperMonitor.NotLocalException) { return new(false, "notLocal", null, null, null); }
-                catch (SocketException) { return new(false, "dns", null, null, null); }
-                catch (MqttFailure f) { return new(false, f.Kind, null, null, null); }
-            }
+            if (s.Fingerprint is null) return await ReadPinAsync(s, resolve, ct);
             // no key to send (none typed, or a saved one that had no pin): the page asks for it, TrueNAS refused nothing
             if (s.Username is null || s.ApiKey is null) return new(false, "config", null, null, null);
             var trust = new TrueNasRpc.Trust();
@@ -829,5 +863,25 @@ public sealed class TrueNasMonitor(ConfigStore config, ILogger<TrueNasMonitor> l
             catch (Exception e) { return new(false, TrueNasRpc.KindOf(e, trust, s.Fingerprint), null, null, null); }
         }
         finally { TestGate.Release(); }
+    }
+
+    /// <summary>
+    /// The first Test of a server with no pin, of either type: the TLS handshake only, to each local address in turn as the
+    /// pinned connection does, to read the certificate for the page to show and pin. Nothing is sent.
+    /// </summary>
+    internal static async Task<TrueNasTestResult> ReadPinAsync(TrueNasServer s, Func<string, CancellationToken, Task<IPAddress[]>> resolve, CancellationToken ct)
+    {
+        try
+        {
+            var local = await KlipperMonitor.LocalAddressesAsync(s.Host!, resolve, ct);
+            for (var i = 0; ; i++)
+            {
+                try { return new(false, "unpinned", await BambuMonitor.ReadCertificateAsync(local[i].ToString(), s.Port, ct), null, null); }
+                catch (MqttFailure) when (i < local.Count - 1) { }
+            }
+        }
+        catch (KlipperMonitor.NotLocalException) { return new(false, "notLocal", null, null, null); }
+        catch (SocketException) { return new(false, "dns", null, null, null); }
+        catch (MqttFailure f) { return new(false, f.Kind, null, null, null); }
     }
 }
