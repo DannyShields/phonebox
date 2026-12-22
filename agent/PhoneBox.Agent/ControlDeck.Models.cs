@@ -10,6 +10,7 @@ public sealed class ControlDeckConfig
     public bool AllowPower { get; set; }
     public bool AllowOnlineRadioLogos { get; set; }
     /// <summary>Outputs the audio widgets leave out of their lists, by device id. Inputs are unaffected.</summary>
+    [System.Text.Json.Serialization.JsonConverter(typeof(LenientStringListJsonConverter))]
     public List<string> HiddenOutputs { get; set; } = [];
     /// <summary>
     /// Linux level meters (parec), off by default: reading what an output or application plays makes KDE Plasma's tray

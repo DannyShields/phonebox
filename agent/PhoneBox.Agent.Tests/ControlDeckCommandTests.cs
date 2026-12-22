@@ -89,8 +89,16 @@ public sealed class ControlDeckCommandTests
     {
         using var f = new Fixture("""{"hiddenOutputs":["speaker",null," ","speaker","headset"]}""");
         Assert.Equal(["speaker", "headset"], f.Config.Get().Controls.HiddenOutputs);
-        using var none = new Fixture("""{"hiddenOutputs":null}""");
-        Assert.Empty(none.Config.Get().Controls.HiddenOutputs);
+        // a malformed list costs only itself: the rest of the section is still read
+        foreach (var bad in new[] { "null", "42", "\"speaker\"", "{}" })
+        {
+            using var g = new Fixture($$"""{"hiddenOutputs":{{bad}},"allowPower":true}""");
+            Assert.Empty(g.Config.Get().Controls.HiddenOutputs);
+            Assert.True(g.Config.Get().Controls.AllowPower);
+        }
+        using var mixed = new Fixture("""{"hiddenOutputs":["speaker",42],"allowPower":true}""");
+        Assert.Equal(["speaker"], mixed.Config.Get().Controls.HiddenOutputs);
+        Assert.True(mixed.Config.Get().Controls.AllowPower);
     }
 
     [Fact]
